@@ -1,6 +1,6 @@
 //! HTTP API: standard Cashu NUT endpoints plus Ark extensions.
 
-use crate::error::Result;
+use crate::error::{MintError, Result};
 use crate::health::collect_health;
 use crate::mint_backend::MintBackend;
 use crate::types::*;
@@ -22,10 +22,25 @@ pub fn router(backend: AppState) -> Router {
         .route("/v1/mint/quote/bolt11", post(mint_quote))
         .route("/v1/mint/quote/bolt11/{quote_id}", get(get_mint_quote))
         .route("/v1/mint/bolt11", post(mint))
+        .route("/v1/mint/quote/bolt12", post(mint_quote_bolt12))
+        .route(
+            "/v1/mint/quote/bolt12/{quote_id}",
+            get(get_mint_quote_bolt12),
+        )
+        .route("/v1/mint/bolt12", post(mint_bolt12))
         .route("/v1/melt/quote/bolt11", post(melt_quote))
         .route("/v1/melt/quote/bolt11/{quote_id}", get(get_melt_quote))
         .route("/v1/melt/bolt11", post(melt))
+        .route("/v1/melt/quote/bolt12", post(melt_quote_bolt12))
+        .route(
+            "/v1/melt/quote/bolt12/{quote_id}",
+            get(get_melt_quote_bolt12),
+        )
+        .route("/v1/melt/bolt12", post(melt_bolt12))
         .route("/v1/swap", post(swap))
+        .route("/v1/checkstate", post(checkstate))
+        // NUT-17
+        .route("/v1/ws", get(crate::ws::ws_upgrade))
         .route("/v1/receipts/{quote_id}", get(receipts_for_quote))
         // Ark extensions
         .route("/ark/vtxo/{token_id}", get(token_vtxo))
@@ -38,7 +53,80 @@ pub fn router(backend: AppState) -> Router {
         .route("/v1/pol/ots/{epoch_day}", get(pol_ots))
         // Ops
         .route("/health", get(health))
+        // NUT-21: clear-auth check on the operator's protected endpoints.
+        .layer(axum::middleware::from_fn_with_state(
+            backend.clone(),
+            clear_auth,
+        ))
         .with_state(backend)
+}
+
+/// NUT-21 middleware: protected endpoints require a valid `Clear-auth` CAT.
+async fn clear_auth(
+    State(b): State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let cfg = &b.config().auth;
+    if !cfg.enabled
+        || !crate::auth::endpoint_is_protected(cfg, req.method().as_str(), req.uri().path())
+    {
+        return next.run(req).await;
+    }
+    let token = req
+        .headers()
+        .get("clear-auth")
+        .and_then(|v| v.to_str().ok());
+    let Some(token) = token else {
+        return MintError::ClearAuthRequired.into_response();
+    };
+    match b.verify_cat(token).await {
+        Ok(_sub) => next.run(req).await,
+        Err(e) => e.into_response(),
+    }
+}
+
+async fn mint_quote_bolt12(
+    State(b): State<AppState>,
+    Json(req): Json<MintQuoteBolt12Request>,
+) -> Result<Json<MintQuoteBolt12Response>> {
+    Ok(Json(b.mint_quote_bolt12(req).await?))
+}
+
+async fn get_mint_quote_bolt12(
+    State(b): State<AppState>,
+    Path(quote_id): Path<String>,
+) -> Result<Json<MintQuoteBolt12Response>> {
+    Ok(Json(b.get_mint_quote_bolt12(&quote_id).await?))
+}
+
+async fn mint_bolt12(
+    State(b): State<AppState>,
+    Json(req): Json<MintBolt12Request>,
+) -> Result<Json<MintBolt11Response>> {
+    Ok(Json(b.mint_bolt12(req).await?))
+}
+
+async fn melt_quote_bolt12(
+    State(b): State<AppState>,
+    Json(req): Json<MeltQuoteBolt12Request>,
+) -> Result<Json<MeltQuoteBolt12Response>> {
+    Ok(Json(b.melt_quote_bolt12(req).await?))
+}
+
+async fn get_melt_quote_bolt12(
+    State(b): State<AppState>,
+    Path(quote_id): Path<String>,
+) -> Result<Json<MeltQuoteBolt12Response>> {
+    Ok(Json(b.get_melt_quote_bolt12(&quote_id).await?))
+}
+
+async fn melt_bolt12(
+    State(b): State<AppState>,
+    Json(req): Json<MeltBolt12Request>,
+) -> Result<Json<MeltBolt12Response>> {
+    Ok(Json(b.melt_bolt12(req).await?))
 }
 
 async fn info(State(b): State<AppState>) -> Json<MintInfo> {
@@ -102,6 +190,13 @@ async fn melt(
     Ok(Json(b.melt(req).await?))
 }
 
+async fn checkstate(
+    State(b): State<AppState>,
+    Json(req): Json<CheckStateRequest>,
+) -> Result<Json<CheckStateResponse>> {
+    Ok(Json(b.check_state(req).await?))
+}
+
 async fn swap(
     State(b): State<AppState>,
     Json(req): Json<SwapRequest>,
@@ -134,9 +229,7 @@ async fn refresh_status(State(b): State<AppState>) -> Result<Json<RefreshStatusR
     Ok(Json(b.refresh_status().await?))
 }
 
-async fn transparency_summary(
-    State(b): State<AppState>,
-) -> Result<Json<TransparencySummary>> {
+async fn transparency_summary(State(b): State<AppState>) -> Result<Json<TransparencySummary>> {
     Ok(Json(b.transparency_summary().await?))
 }
 

@@ -23,7 +23,8 @@ CREATE TABLE IF NOT EXISTS spent_secrets (
     amount_sat    INTEGER NOT NULL,
     spent_at      INTEGER NOT NULL,
     state         TEXT NOT NULL DEFAULT 'spent',
-    pending_quote TEXT
+    pending_quote TEXT,
+    y             TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_spent_keyset ON spent_secrets(keyset_id);
@@ -37,6 +38,7 @@ CREATE TABLE IF NOT EXISTS melt_quotes (
     state           TEXT NOT NULL,
     expiry          INTEGER NOT NULL,
     preimage        TEXT,
+    method          TEXT,
     created_at      INTEGER NOT NULL,
     updated_at      INTEGER NOT NULL
 );
@@ -69,6 +71,8 @@ pub struct MeltQuoteRecord {
     /// settles, recorded at reserve time so the reconcile and recovery
     /// paths can finish the same release.
     pub token_ids: Vec<String>,
+    /// Payment method: `bolt11` (default) or `bolt12` (NUT-25).
+    pub method: String,
     /// Whether the VTXO backing release for the net burn has completed.
     /// Set only after it has, so a crash before it retries on recovery.
     pub backing_released: bool,
@@ -116,6 +120,12 @@ impl SpentSecretStore {
             "pending_quote",
             "pending_quote TEXT",
         )?;
+        // NUT-07 looks proofs up by Y = hash_to_curve(secret). Add the column
+        // and backfill rows written before it existed.
+        if Self::ensure_column(&conn, "spent_secrets", "y", "y TEXT")? {
+            Self::backfill_y(&conn)?;
+        }
+        conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_spent_y ON spent_secrets(y);")?;
         // Migrations for databases created before NUT-08 change support.
         Self::ensure_column(
             &conn,
@@ -137,6 +147,11 @@ impl SpentSecretStore {
             "change_signatures TEXT",
         )?;
         Self::ensure_column(&conn, "melt_quotes", "token_ids", "token_ids TEXT")?;
+        Self::ensure_column(&conn, "melt_quotes", "method", "method TEXT")?;
+        conn.execute(
+            "UPDATE melt_quotes SET method = 'bolt11' WHERE method IS NULL",
+            [],
+        )?;
         let added_backing_released = Self::ensure_column(
             &conn,
             "melt_quotes",
@@ -154,6 +169,49 @@ impl SpentSecretStore {
         Ok(SpentSecretStore {
             conn: Arc::new(Mutex::new(conn)),
         })
+    }
+
+    /// NUT-00 `Y = hash_to_curve(secret)` as compressed-point hex.
+    pub fn y_of(secret: &str) -> Result<String> {
+        cdk_common::dhke::hash_to_curve(secret.as_bytes())
+            .map(|p| p.to_string())
+            .map_err(|e| MintError::InvalidRequest(format!("hash_to_curve: {e}")))
+    }
+
+    fn backfill_y(conn: &Connection) -> Result<()> {
+        let secrets: Vec<String> = {
+            let mut stmt = conn.prepare("SELECT secret FROM spent_secrets WHERE y IS NULL")?;
+            let rows = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<std::result::Result<_, _>>()?;
+            rows
+        };
+        for secret in secrets {
+            conn.execute(
+                "UPDATE spent_secrets SET y = ?2 WHERE secret = ?1",
+                params![secret, Self::y_of(&secret)?],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// NUT-07 state of each Y: `spent` (burned), `pending` (reserved by an
+    /// in-flight melt) or `None` (unknown to the mint, so unspent). Y values
+    /// are compared case-insensitively.
+    pub fn states_for_ys(&self, ys: &[String]) -> Result<Vec<Option<String>>> {
+        let conn = self.conn.lock().unwrap();
+        let mut out = Vec::with_capacity(ys.len());
+        for y in ys {
+            let state: Option<String> = conn
+                .query_row(
+                    "SELECT state FROM spent_secrets WHERE y = ?1",
+                    params![y.to_lowercase()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            out.push(state);
+        }
+        Ok(out)
     }
 
     /// Add a column when missing; returns whether it was added.
@@ -225,13 +283,14 @@ impl SpentSecretStore {
         let spent_at = Self::now() as i64;
         for proof in proofs {
             tx.execute(
-                "INSERT INTO spent_secrets (secret, keyset_id, amount_sat, spent_at, state)
-                 VALUES (?1, ?2, ?3, ?4, 'spent')",
+                "INSERT INTO spent_secrets (secret, keyset_id, amount_sat, spent_at, state, y)
+                 VALUES (?1, ?2, ?3, ?4, 'spent', ?5)",
                 params![
                     proof.secret,
                     keyset_id,
                     proof.amount as i64,
                     spent_at,
+                    Self::y_of(&proof.secret)?,
                 ],
             )?;
         }
@@ -248,8 +307,8 @@ impl SpentSecretStore {
             "INSERT INTO melt_quotes
              (quote_id, amount_sat, fee_reserve_sat, request, payment_hash, state, expiry, preimage,
               change_outputs, fee_paid_sat, input_total_sat, change_signatures, token_ids,
-              backing_released, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, NULL, NULL, NULL, NULL, 0, ?9, ?9)",
+              backing_released, method, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, NULL, NULL, NULL, NULL, 0, ?9, ?10, ?10)",
             params![
                 record.quote_id,
                 record.amount_sat as i64,
@@ -259,6 +318,7 @@ impl SpentSecretStore {
                 record.state.as_str(),
                 record.expiry as i64,
                 serde_json::to_string(&record.change_outputs).unwrap_or_else(|_| "[]".into()),
+                record.method,
                 now,
             ],
         )?;
@@ -270,7 +330,7 @@ impl SpentSecretStore {
         conn.query_row(
             "SELECT quote_id, amount_sat, fee_reserve_sat, request, payment_hash, state, expiry, preimage,
                     change_outputs, fee_paid_sat, input_total_sat, change_signatures,
-                    token_ids, backing_released
+                    token_ids, backing_released, method
              FROM melt_quotes WHERE quote_id = ?1",
             params![quote_id],
             Self::row_to_melt_quote,
@@ -309,6 +369,9 @@ impl SpentSecretStore {
             change_signatures,
             token_ids,
             backing_released: r.get::<_, i64>(13)? != 0,
+            method: r
+                .get::<_, Option<String>>(14)?
+                .unwrap_or_else(|| "bolt11".into()),
         })
     }
 
@@ -319,7 +382,7 @@ impl SpentSecretStore {
         let mut stmt = conn.prepare(
             "SELECT quote_id, amount_sat, fee_reserve_sat, request, payment_hash, state, expiry, preimage,
                     change_outputs, fee_paid_sat, input_total_sat, change_signatures,
-                    token_ids, backing_released
+                    token_ids, backing_released, method
              FROM melt_quotes WHERE state = ?1 ORDER BY created_at",
         )?;
         let rows = stmt.query_map(
@@ -341,7 +404,7 @@ impl SpentSecretStore {
         let mut stmt = conn.prepare(
             "SELECT quote_id, amount_sat, fee_reserve_sat, request, payment_hash, state, expiry, preimage,
                     change_outputs, fee_paid_sat, input_total_sat, change_signatures,
-                    token_ids, backing_released
+                    token_ids, backing_released, method
              FROM melt_quotes
              WHERE state = ?1
                AND (backing_released = 0
@@ -403,8 +466,8 @@ impl SpentSecretStore {
             .melt_quote(quote_id)?
             .ok_or_else(|| MintError::QuoteNotFound(quote_id.to_string()))?;
         if !existing.change_signatures.is_empty() {
-            let old = serde_json::to_string(&existing.change_signatures)
-                .unwrap_or_else(|_| "[]".into());
+            let old =
+                serde_json::to_string(&existing.change_signatures).unwrap_or_else(|_| "[]".into());
             let new = serde_json::to_string(signatures).unwrap_or_else(|_| "[]".into());
             if old == new {
                 return Ok(());
@@ -582,9 +645,16 @@ impl SpentSecretStore {
         let now = Self::now() as i64;
         for proof in proofs {
             tx.execute(
-                "INSERT INTO spent_secrets (secret, keyset_id, amount_sat, spent_at, state, pending_quote)
-                 VALUES (?1, ?2, ?3, ?4, 'pending', ?5)",
-                params![proof.secret, keyset_id, proof.amount as i64, now, quote_id],
+                "INSERT INTO spent_secrets (secret, keyset_id, amount_sat, spent_at, state, pending_quote, y)
+                 VALUES (?1, ?2, ?3, ?4, 'pending', ?5, ?6)",
+                params![
+                    proof.secret,
+                    keyset_id,
+                    proof.amount as i64,
+                    now,
+                    quote_id,
+                    Self::y_of(&proof.secret)?
+                ],
             )?;
         }
         let input_total: u64 = proofs.iter().map(|p| p.amount).sum();
@@ -703,6 +773,7 @@ mod tests {
             change_signatures: vec![],
             token_ids: vec![],
             backing_released: false,
+            method: "bolt11".into(),
         }
     }
 
@@ -801,7 +872,13 @@ mod tests {
             b: "02blank1".into(),
         }];
         store
-            .reserve_melt("q1", crate::types::KEYSET_ID, &[proof("s1", 512)], &blanks, &[])
+            .reserve_melt(
+                "q1",
+                crate::types::KEYSET_ID,
+                &[proof("s1", 512)],
+                &blanks,
+                &[],
+            )
             .unwrap();
         let q = store.melt_quote("q1").unwrap().unwrap();
         assert_eq!(q.change_outputs.len(), 1);
@@ -835,6 +912,52 @@ mod tests {
     }
 
     #[test]
+    fn states_for_ys_reports_spent_pending_and_unknown() {
+        let store = SpentSecretStore::open_in_memory().unwrap();
+        store.insert_melt_quote(&quote("q1")).unwrap();
+        store
+            .mark_spent_batch(crate::types::KEYSET_ID, &[proof("burned", 1)])
+            .unwrap();
+        store
+            .reserve_melt("q1", crate::types::KEYSET_ID, &[proof("held", 2)], &[], &[])
+            .unwrap();
+        let ys: Vec<String> = ["burned", "held", "fresh"]
+            .iter()
+            .map(|s| SpentSecretStore::y_of(s).unwrap())
+            .collect();
+        let st = store.states_for_ys(&ys).unwrap();
+        assert_eq!(st[0].as_deref(), Some("spent"));
+        assert_eq!(st[1].as_deref(), Some("pending"));
+        assert_eq!(st[2], None);
+        store.release_melt("q1").unwrap();
+        assert_eq!(store.states_for_ys(&ys[1..2]).unwrap()[0], None);
+    }
+
+    #[test]
+    fn backfills_y_for_rows_written_before_nut07() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("mint.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE spent_secrets (
+                    secret TEXT PRIMARY KEY, keyset_id TEXT NOT NULL,
+                    amount_sat INTEGER NOT NULL, spent_at INTEGER NOT NULL,
+                    state TEXT NOT NULL DEFAULT 'spent', pending_quote TEXT);
+                 INSERT INTO spent_secrets (secret, keyset_id, amount_sat, spent_at)
+                 VALUES ('old', 'k', 8, 1);",
+            )
+            .unwrap();
+        }
+        let store = SpentSecretStore::open(&db).unwrap();
+        let y = SpentSecretStore::y_of("old").unwrap();
+        assert_eq!(
+            store.states_for_ys(&[y]).unwrap()[0].as_deref(),
+            Some("spent")
+        );
+    }
+
+    #[test]
     fn change_signatures_first_write_wins() {
         use crate::types::{BlindSignature, KEYSET_ID};
         let store = SpentSecretStore::open_in_memory().unwrap();
@@ -843,16 +966,14 @@ mod tests {
             amount: 8,
             id: KEYSET_ID.to_string(),
             c: "02sig".into(),
+            dleq: None,
         };
         store.store_change_signatures("q1", &[sig.clone()]).unwrap();
         // An identical rewrite (deterministic re-signing) is a no-op.
         store.store_change_signatures("q1", &[sig.clone()]).unwrap();
         assert_eq!(store.change_signatures("q1").unwrap().len(), 1);
         // A conflicting write would double issue: refused, first kept.
-        let other = BlindSignature {
-            amount: 16,
-            ..sig
-        };
+        let other = BlindSignature { amount: 16, ..sig };
         assert!(store.store_change_signatures("q1", &[other]).is_err());
         assert_eq!(store.change_signatures("q1").unwrap()[0].amount, 8);
     }

@@ -28,7 +28,7 @@ use crate::vtxo_inventory::VtxoInventory;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use tokio::sync::RwLock;
+use tokio::sync::{broadcast, RwLock};
 use uuid::Uuid;
 
 const QUOTE_TTL_SECS: u64 = 600;
@@ -45,6 +45,25 @@ struct MintQuote {
     amount_sat: u64,
     state: QuoteState,
     expiry: u64,
+    /// Payment method: `bolt11` or `bolt12` (NUT-25).
+    method: String,
+    /// NUT-20 locking pubkey (mandatory for bolt12 quotes).
+    pubkey: Option<String>,
+    amount_paid: u64,
+    amount_issued: u64,
+    updated_at: u64,
+}
+
+/// NUT-17 event on the mint's broadcast bus: one state change for one
+/// subscribed object (a quote id or a proof `Y`).
+#[derive(Debug, Clone)]
+pub struct MintEvent {
+    /// NUT-17 subscription kind, e.g. `bolt11_mint_quote` or `proof_state`.
+    pub kind: &'static str,
+    /// The quote id or `Y` the event is about.
+    pub filter: String,
+    /// The NUT-17 notification payload (a quote response or a `ProofState`).
+    pub payload: serde_json::Value,
 }
 
 pub struct MintBackend {
@@ -58,6 +77,7 @@ pub struct MintBackend {
     policy_enforced: bool,
     keyset_state: RwLock<MintKeysetState>,
     mint_quotes: Mutex<HashMap<String, MintQuote>>,
+    events: broadcast::Sender<MintEvent>,
     spent: SpentSecretStore,
     receipts: ReceiptStore,
     receipt_signer: ReceiptSigner,
@@ -77,7 +97,9 @@ impl MintBackend {
         ots: Option<Arc<dyn OtsStamper>>,
     ) -> Self {
         let policy = DefaultSignatoryPolicy::new(config.trust.max_mint_sat);
+        let (events, _) = broadcast::channel(256);
         MintBackend {
+            events,
             policy_enforced: config.trust.signatory_policy_enforced,
             policy,
             pol,
@@ -168,6 +190,91 @@ impl MintBackend {
 
     pub fn pol(&self) -> &PolLedger {
         &self.pol
+    }
+
+    /// NUT-21: verify a clear-auth token against the configured OIDC JWKS;
+    /// returns the token's `sub`.
+    pub async fn verify_cat(&self, token: &str) -> Result<String> {
+        let (issuer, jwks) = crate::auth::jwks_for(&self.config.auth).await?;
+        crate::auth::validate_cat(token, issuer.as_deref(), &jwks)
+    }
+
+    /// NUT-17: subscribe to the mint's state-change events.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<MintEvent> {
+        self.events.subscribe()
+    }
+
+    fn notify(&self, kind: &'static str, filter: String, payload: serde_json::Value) {
+        // No subscribers is normal; lagging subscribers drop events.
+        let _ = self.events.send(MintEvent {
+            kind,
+            filter,
+            payload,
+        });
+    }
+
+    /// Publish the current state of a mint quote (bolt11 or bolt12 shape).
+    fn notify_mint_quote(&self, quote_id: &str) {
+        let (kind, payload) = {
+            let quotes = self.mint_quotes.lock().unwrap();
+            let Some(q) = quotes.get(quote_id) else {
+                return;
+            };
+            if q.method == "bolt12" {
+                (
+                    "bolt12_mint_quote",
+                    serde_json::to_value(Self::mint_quote_bolt12_body(quote_id, q)).unwrap(),
+                )
+            } else {
+                (
+                    "bolt11_mint_quote",
+                    serde_json::to_value(MintQuoteBolt11Response {
+                        quote: quote_id.to_string(),
+                        request: format!("lnbcmock1{quote_id}"),
+                        amount: q.amount_sat,
+                        unit: "sat".into(),
+                        state: q.state,
+                        expiry: q.expiry,
+                    })
+                    .unwrap(),
+                )
+            }
+        };
+        self.notify(kind, quote_id.to_string(), payload);
+    }
+
+    /// Publish the current state of a melt quote (bolt11 or bolt12 shape).
+    fn notify_melt_quote(&self, quote_id: &str) {
+        let Ok(Some(q)) = self.spent.melt_quote(quote_id) else {
+            return;
+        };
+        let (kind, payload) = if q.method == "bolt12" {
+            (
+                "bolt12_melt_quote",
+                serde_json::to_value(Self::melt_quote_bolt12_body(&q)).unwrap(),
+            )
+        } else {
+            (
+                "bolt11_melt_quote",
+                serde_json::to_value(Self::melt_quote_bolt11_body(&q)).unwrap(),
+            )
+        };
+        self.notify(kind, quote_id.to_string(), payload);
+    }
+
+    /// Publish a NUT-07 proof-state notification for each input.
+    fn notify_proof_states(&self, inputs: &[Proof], state: ProofStateKind) {
+        for proof in inputs {
+            if let Ok(y) = SpentSecretStore::y_of(&proof.secret) {
+                let payload = serde_json::to_value(ProofState {
+                    y: y.clone(),
+                    state,
+                    witness: None,
+                })
+                .unwrap();
+                self.notify("proof_state", y, payload);
+            }
+        }
     }
 
     fn now() -> u64 {
@@ -267,6 +374,42 @@ impl MintBackend {
     pub async fn info(&self) -> MintInfo {
         let state = self.keyset_state.read().await;
         let active_id = state.active_keyset_id.clone();
+        // bolt12 (NUT-25) and MPP (NUT-15) are only offered on the mock
+        // backend: the real payout paths have no bolt12 offer/partial-payment
+        // support, so they are not advertised there.
+        let mock_ark = self.config.ark.backend == "mock";
+        let mut mint_methods =
+            vec![serde_json::json!({"method": "bolt11", "unit": "sat", "id": active_id})];
+        let mut melt_methods =
+            vec![serde_json::json!({"method": "bolt11", "unit": "sat", "id": active_id})];
+        if mock_ark {
+            mint_methods
+                .push(serde_json::json!({"method": "bolt12", "unit": "sat", "id": active_id}));
+            melt_methods
+                .push(serde_json::json!({"method": "bolt12", "unit": "sat", "id": active_id}));
+        }
+        let mut nuts = serde_json::json!({
+            "4": { "methods": mint_methods, "disabled": false },
+            "5": { "methods": melt_methods, "disabled": false },
+            "7": { "supported": true },
+            "8": { "supported": true },
+            "12": { "supported": self.config.signatory.backend != "mock" },
+            "17": { "supported": true },
+            "20": { "supported": true },
+        });
+        if mock_ark {
+            nuts["15"] = serde_json::json!({"methods": [{"method": "bolt11", "unit": "sat"}]});
+        }
+        let auth = &self.config.auth;
+        if auth.enabled {
+            nuts["21"] = serde_json::json!({
+                "openid_discovery": auth.openid_discovery,
+                "client_id": auth.client_id,
+                "protected_endpoints": auth.protected_endpoints.iter().map(|e| {
+                    serde_json::json!({"method": e.method, "path": e.path})
+                }).collect::<Vec<_>>(),
+            });
+        }
         MintInfo {
             name: self.config.mint.name.clone(),
             pubkey: state.pubkey.clone(),
@@ -274,13 +417,38 @@ impl MintBackend {
             description: self.config.mint.description.clone(),
             contact: vec![],
             motd: None,
-            nuts: serde_json::json!({
-                "4": { "methods": [{"method": "bolt11", "unit": "sat", "id": active_id}], "disabled": false },
-                "5": { "methods": [{"method": "bolt11", "unit": "sat", "id": active_id}], "disabled": false },
-                "8": { "supported": true },
-            }),
+            nuts,
             receipt_pubkey: Some(self.receipt_signer.pubkey_hex()),
         }
+    }
+
+    // -- NUT-07: proof state check --------------------------------------------
+
+    /// NUT-07 `POST /v1/checkstate`: UNSPENT, PENDING (reserved by an
+    /// in-flight melt) or SPENT for each Y. Read-only.
+    pub async fn check_state(&self, req: CheckStateRequest) -> Result<CheckStateResponse> {
+        for y in &req.ys {
+            let ok = y.len() == 66 && y.chars().all(|c| c.is_ascii_hexdigit());
+            if !ok {
+                return Err(MintError::InvalidRequest(format!("invalid Y: {y}")));
+            }
+        }
+        let found = self.spent.states_for_ys(&req.ys)?;
+        let states = req
+            .ys
+            .into_iter()
+            .zip(found)
+            .map(|(y, st)| ProofState {
+                y,
+                state: match st.as_deref() {
+                    Some("spent") => ProofStateKind::Spent,
+                    Some("pending") => ProofStateKind::Pending,
+                    _ => ProofStateKind::Unspent,
+                },
+                witness: None,
+            })
+            .collect();
+        Ok(CheckStateResponse { states })
     }
 
     // -- NUT-04: deposit ----------------------------------------------------
@@ -296,8 +464,15 @@ impl MintBackend {
             return Err(MintError::InvalidRequest("amount must be > 0".into()));
         }
 
+        // NUT-20: an optional locking pubkey restricts minting to whoever
+        // can sign with the matching secret key.
+        if let Some(pk) = &req.pubkey {
+            validate_nut20_pubkey(pk)?;
+        }
+
         let quote_id = Uuid::new_v4().to_string();
         let expiry = Self::now() + QUOTE_TTL_SECS;
+        let now = Self::now();
 
         // The scaffold has no LN invoice generation; the mock ASP "settles"
         // quotes immediately, so they are born PAID. Real flow: ASP issues a
@@ -307,11 +482,17 @@ impl MintBackend {
             amount_sat: req.amount,
             state: QuoteState::Paid,
             expiry,
+            method: "bolt11".into(),
+            pubkey: req.pubkey.clone(),
+            amount_paid: req.amount,
+            amount_issued: 0,
+            updated_at: now,
         };
         self.mint_quotes
             .lock()
             .unwrap()
             .insert(quote_id.clone(), quote);
+        self.notify_mint_quote(&quote_id);
 
         Ok(MintQuoteBolt11Response {
             quote: quote_id.clone(),
@@ -323,11 +504,93 @@ impl MintBackend {
         })
     }
 
+    // -- NUT-25: bolt12 deposit ---------------------------------------------
+
+    /// NUT-25 `POST /v1/mint/quote/bolt12`. Mock backend only: a real
+    /// backend would have to generate an actual bolt12 offer, which neither
+    /// barkd nor Arkade can do today.
+    pub async fn mint_quote_bolt12(
+        &self,
+        req: MintQuoteBolt12Request,
+    ) -> Result<MintQuoteBolt12Response> {
+        if req.unit != "sat" {
+            return Err(MintError::InvalidRequest(format!(
+                "unsupported unit: {}",
+                req.unit
+            )));
+        }
+        if self.config.ark.backend != "mock" {
+            return Err(MintError::InvalidRequest(
+                "bolt12 is only available on the mock backend: no LN offer support".into(),
+            ));
+        }
+        // The mock offer carries no amount negotiation; amountless offers
+        // would mint nothing, so an amount is required here.
+        let amount = req.amount.ok_or_else(|| {
+            MintError::InvalidRequest("mock bolt12 mint quotes require an amount".into())
+        })?;
+        if amount == 0 {
+            return Err(MintError::InvalidRequest("amount must be > 0".into()));
+        }
+        // NUT-25 makes the NUT-20 locking pubkey mandatory.
+        validate_nut20_pubkey(&req.pubkey)?;
+
+        let quote_id = Uuid::new_v4().to_string();
+        let expiry = Self::now() + QUOTE_TTL_SECS;
+        let now = Self::now();
+        let quote = MintQuote {
+            amount_sat: amount,
+            state: QuoteState::Paid,
+            expiry,
+            method: "bolt12".into(),
+            pubkey: Some(req.pubkey.clone()),
+            amount_paid: amount,
+            amount_issued: 0,
+            updated_at: now,
+        };
+        self.mint_quotes
+            .lock()
+            .unwrap()
+            .insert(quote_id.clone(), quote);
+        self.notify_mint_quote(&quote_id);
+
+        let quotes = self.mint_quotes.lock().unwrap();
+        let q = quotes.get(&quote_id).expect("just inserted");
+        Ok(Self::mint_quote_bolt12_body(&quote_id, q))
+    }
+
+    /// NUT-25 `GET /v1/mint/quote/bolt12/{quote_id}`.
+    pub async fn get_mint_quote_bolt12(&self, quote_id: &str) -> Result<MintQuoteBolt12Response> {
+        let quotes = self.mint_quotes.lock().unwrap();
+        let quote = quotes
+            .get(quote_id)
+            .filter(|q| q.method == "bolt12")
+            .ok_or_else(|| MintError::QuoteNotFound(quote_id.into()))?;
+        Ok(Self::mint_quote_bolt12_body(quote_id, quote))
+    }
+
+    fn mint_quote_bolt12_body(quote_id: &str, q: &MintQuote) -> MintQuoteBolt12Response {
+        MintQuoteBolt12Response {
+            quote: quote_id.to_string(),
+            request: format!("lno1mock1{quote_id}"),
+            amount: Some(q.amount_sat),
+            unit: "sat".into(),
+            method: "bolt12".into(),
+            state: q.state,
+            expiry: Some(q.expiry),
+            pubkey: q.pubkey.clone().unwrap_or_default(),
+            amount_paid: q.amount_paid,
+            amount_issued: q.amount_issued,
+            updated_at: q.updated_at,
+        }
+    }
+
     /// NUT-04: poll mint quote state by id.
     pub async fn get_mint_quote(&self, quote_id: &str) -> Result<MintQuoteBolt11Response> {
         let quotes = self.mint_quotes.lock().unwrap();
         let quote = quotes
             .get(quote_id)
+            .filter(|q| q.method == "bolt11")
             .ok_or_else(|| MintError::QuoteNotFound(quote_id.into()))?;
         Ok(MintQuoteBolt11Response {
             quote: quote_id.into(),
@@ -340,26 +603,54 @@ impl MintBackend {
     }
 
     pub async fn mint(&self, req: MintBolt11Request) -> Result<MintBolt11Response> {
-        let amount_sat = {
+        self.mint_internal(&req.quote, &req.outputs, req.signature.as_deref(), "bolt11")
+            .await
+    }
+
+    /// NUT-25 `POST /v1/mint/bolt12`: the same issuance flow; the quote's
+    /// NUT-20 locking pubkey is mandatory, so a signature is always required.
+    pub async fn mint_bolt12(&self, req: MintBolt12Request) -> Result<MintBolt11Response> {
+        self.mint_internal(&req.quote, &req.outputs, req.signature.as_deref(), "bolt12")
+            .await
+    }
+
+    async fn mint_internal(
+        &self,
+        quote_id: &str,
+        outputs: &[BlindedMessage],
+        signature: Option<&str>,
+        method: &str,
+    ) -> Result<MintBolt11Response> {
+        let (amount_sat, locking_pubkey) = {
             let quotes = self.mint_quotes.lock().unwrap();
             let quote = quotes
-                .get(&req.quote)
-                .ok_or_else(|| MintError::QuoteNotFound(req.quote.clone()))?;
+                .get(quote_id)
+                .filter(|q| q.method == method)
+                .ok_or_else(|| MintError::QuoteNotFound(quote_id.to_string()))?;
             match quote.state {
-                QuoteState::Issued => return Err(MintError::QuoteAlreadyIssued(req.quote.clone())),
+                QuoteState::Issued => {
+                    return Err(MintError::QuoteAlreadyIssued(quote_id.to_string()))
+                }
                 QuoteState::Paid => {}
-                _ => return Err(MintError::QuoteNotPaid(req.quote.clone())),
+                _ => return Err(MintError::QuoteNotPaid(quote_id.to_string())),
             }
             if Self::now() > quote.expiry {
                 return Err(MintError::InvalidRequest(format!(
                     "quote expired: {}",
-                    req.quote
+                    quote_id
                 )));
             }
-            quote.amount_sat
+            (quote.amount_sat, quote.pubkey.clone())
         };
 
-        let output_total = self.validate_outputs(&req.outputs)?;
+        // NUT-20: a quote locked to a pubkey can only be minted with a
+        // BIP-340 signature over the quote id and the outputs.
+        if let Some(pubkey) = &locking_pubkey {
+            let sig = signature.ok_or(MintError::MintQuoteSignatureInvalid)?;
+            verify_mint_quote_signature(quote_id, outputs, pubkey, sig)?;
+        }
+
+        let output_total = self.validate_outputs(outputs)?;
         if output_total != amount_sat {
             return Err(MintError::Unbalanced {
                 inputs: amount_sat,
@@ -376,32 +667,32 @@ impl MintBackend {
         // Map this issuance batch to a backing VTXO. The batch (quote) id is
         // the token_id; individual proofs aren't linkable to it (blinding).
         self.inventory
-            .allocate_vtxo_for_tokens(&req.quote, amount_msat)?;
+            .allocate_vtxo_for_tokens(quote_id, amount_msat)?;
 
         let mapping = self
             .inventory
-            .get_mapping(&req.quote)?
-            .ok_or_else(|| MintError::MappingNotFound(req.quote.clone()))?;
+            .get_mapping(quote_id)?
+            .ok_or_else(|| MintError::MappingNotFound(quote_id.to_string()))?;
 
         if self.policy_enforced {
             let quote_state = self
                 .mint_quotes
                 .lock()
                 .unwrap()
-                .get(&req.quote)
+                .get(quote_id)
                 .map(|q| q.state)
                 .unwrap_or(QuoteState::Unpaid);
             let quote_expiry = self
                 .mint_quotes
                 .lock()
                 .unwrap()
-                .get(&req.quote)
+                .get(quote_id)
                 .map(|q| q.expiry)
                 .unwrap_or(0);
             self.policy.can_sign_mint(&MintSignRequest {
-                quote_id: &req.quote,
+                quote_id,
                 amount_sat,
-                outputs: &req.outputs,
+                outputs,
                 quote_state,
                 quote_expiry,
                 now: Self::now(),
@@ -410,21 +701,22 @@ impl MintBackend {
             })?;
         }
 
-        let signatures = self.signer.blind_sign(&req.outputs).await?;
+        let signatures = self.signer.blind_sign(outputs).await?;
 
-        let b_points: Vec<String> = req.outputs.iter().map(|o| o.b.clone()).collect();
+        let b_points: Vec<String> = outputs.iter().map(|o| o.b.clone()).collect();
         self.pol
-            .record_mint(&self.active_keyset_id(), &req.quote, amount_sat, &b_points)?;
+            .record_mint(&self.active_keyset_id(), quote_id, amount_sat, &b_points)?;
 
-        self.mint_quotes
-            .lock()
-            .unwrap()
-            .get_mut(&req.quote)
-            .expect("quote exists")
-            .state = QuoteState::Issued;
+        {
+            let mut quotes = self.mint_quotes.lock().unwrap();
+            let q = quotes.get_mut(quote_id).expect("quote exists");
+            q.state = QuoteState::Issued;
+            q.amount_issued = amount_sat;
+            q.updated_at = Self::now();
+        }
+        self.notify_mint_quote(quote_id);
 
-        if let Err(e) =
-            self.issue_receipt("mint", &req.quote, amount_sat, None, None, None, "issued")
+        if let Err(e) = self.issue_receipt("mint", quote_id, amount_sat, None, None, None, "issued")
         {
             // The issuance state transition already committed; the failure
             // is logged and the PoL anchor (if that was the failure) is
@@ -475,7 +767,7 @@ impl MintBackend {
         }
 
         let live = self.config.melt_uses_live_payout();
-        let (amount_sat, payment_hash) = match decode_invoice(&req.request) {
+        let (mut amount_sat, payment_hash) = match decode_invoice(&req.request) {
             Ok((amount, hash)) => (amount, Some(hash)),
             Err(e) if live => return Err(e),
             Err(_) => (mock_amount_from_request(&req.request), None),
@@ -491,10 +783,30 @@ impl MintBackend {
             }
         }
 
-        let fee_reserve_sat = self
-            .ark
-            .estimate_lightning_send_fee_sat(amount_sat)
-            .await?;
+        // NUT-15: the wallet may ask the mint to pay only a partial amount
+        // of the invoice as one leg of a multi-path payment. Only the mock
+        // backend can honor that; a real LN backend paying an arbitrary
+        // partial amount is not wired up.
+        if let Some(mpp) = req.options.as_ref().and_then(|o| o.mpp.as_ref()) {
+            if live {
+                return Err(MintError::InvalidRequest(
+                    "NUT-15 multi-path payments are only available on the mock backend".into(),
+                ));
+            }
+            if mpp.amount == 0 {
+                return Err(MintError::InvalidRequest("mpp amount must be > 0".into()));
+            }
+            let partial_sat = mpp.amount.div_ceil(MSAT_PER_SAT);
+            if partial_sat > amount_sat {
+                return Err(MintError::InvalidRequest(format!(
+                    "mpp amount {} msat exceeds invoice amount {} sat",
+                    mpp.amount, amount_sat
+                )));
+            }
+            amount_sat = partial_sat;
+        }
+
+        let fee_reserve_sat = self.ark.estimate_lightning_send_fee_sat(amount_sat).await?;
 
         let quote_id = Uuid::new_v4().to_string();
         let expiry = Self::now() + QUOTE_TTL_SECS;
@@ -513,7 +825,9 @@ impl MintBackend {
             change_signatures: vec![],
             token_ids: vec![],
             backing_released: false,
+            method: "bolt11".into(),
         })?;
+        self.notify_melt_quote(&quote_id);
 
         Ok(MeltQuoteBolt11Response {
             quote: quote_id.clone(),
@@ -527,11 +841,122 @@ impl MintBackend {
         })
     }
 
+    // -- NUT-25: bolt12 withdrawal ------------------------------------------
+
+    /// NUT-25 `POST /v1/melt/quote/bolt12`. Mock backend only: paying a real
+    /// bolt12 offer needs LN offer support the payout backends do not have.
+    pub async fn melt_quote_bolt12(
+        &self,
+        req: MeltQuoteBolt12Request,
+    ) -> Result<MeltQuoteBolt12Response> {
+        if req.unit != "sat" {
+            return Err(MintError::InvalidRequest(format!(
+                "unsupported unit: {}",
+                req.unit
+            )));
+        }
+        if req.request.is_empty() {
+            return Err(MintError::InvalidRequest("empty payment request".into()));
+        }
+        if self.config.ark.backend != "mock" {
+            return Err(MintError::InvalidRequest(
+                "bolt12 is only available on the mock backend: no LN offer support".into(),
+            ));
+        }
+        // The mock offer is amountless; the amount must come from options.
+        let amount_msat = req
+            .options
+            .as_ref()
+            .and_then(|o| o.amountless.as_ref())
+            .map(|a| a.amount_msat)
+            .ok_or_else(|| {
+                MintError::InvalidRequest(
+                    "mock bolt12 offers are amountless: options.amountless.amount_msat is required"
+                        .into(),
+                )
+            })?;
+        if amount_msat == 0 {
+            return Err(MintError::InvalidRequest("amount_msat must be > 0".into()));
+        }
+        let amount_sat = amount_msat.div_ceil(MSAT_PER_SAT);
+        let fee_reserve_sat = self.ark.estimate_lightning_send_fee_sat(amount_sat).await?;
+
+        let quote_id = Uuid::new_v4().to_string();
+        let expiry = Self::now() + QUOTE_TTL_SECS;
+        self.spent.insert_melt_quote(&MeltQuoteRecord {
+            quote_id: quote_id.clone(),
+            amount_sat,
+            fee_reserve_sat,
+            request: req.request,
+            payment_hash: None,
+            state: MeltQuoteState::Unpaid,
+            expiry,
+            preimage: None,
+            change_outputs: vec![],
+            fee_paid_sat: None,
+            input_total_sat: None,
+            change_signatures: vec![],
+            token_ids: vec![],
+            backing_released: false,
+            method: "bolt12".into(),
+        })?;
+        self.notify_melt_quote(&quote_id);
+        let quote = self.spent.melt_quote(&quote_id)?.expect("just inserted");
+        Ok(Self::melt_quote_bolt12_body(&quote))
+    }
+
+    /// NUT-25 `GET /v1/melt/quote/bolt12/{quote_id}`.
+    pub async fn get_melt_quote_bolt12(&self, quote_id: &str) -> Result<MeltQuoteBolt12Response> {
+        let quote = self
+            .spent
+            .melt_quote(quote_id)?
+            .filter(|q| q.method == "bolt12")
+            .ok_or_else(|| MintError::QuoteNotFound(quote_id.into()))?;
+        Ok(Self::melt_quote_bolt12_body(&quote))
+    }
+
+    fn melt_quote_bolt11_body(q: &MeltQuoteRecord) -> MeltQuoteBolt11Response {
+        MeltQuoteBolt11Response {
+            quote: q.quote_id.clone(),
+            amount: q.amount_sat,
+            fee_reserve: q.fee_reserve_sat,
+            unit: "sat".into(),
+            state: public_melt_state(q.state),
+            expiry: q.expiry,
+            payment_preimage: q.preimage.clone(),
+            change: if q.change_signatures.is_empty() {
+                None
+            } else {
+                Some(q.change_signatures.clone())
+            },
+        }
+    }
+
+    fn melt_quote_bolt12_body(q: &MeltQuoteRecord) -> MeltQuoteBolt12Response {
+        MeltQuoteBolt12Response {
+            quote: q.quote_id.clone(),
+            request: q.request.clone(),
+            amount: q.amount_sat,
+            unit: "sat".into(),
+            method: "bolt12".into(),
+            fee_reserve: q.fee_reserve_sat,
+            state: public_melt_state(q.state),
+            expiry: q.expiry,
+            payment_preimage: q.preimage.clone(),
+            change: if q.change_signatures.is_empty() {
+                None
+            } else {
+                Some(q.change_signatures.clone())
+            },
+        }
+    }
+
     /// NUT-05: poll melt quote state by id.
     pub async fn get_melt_quote(&self, quote_id: &str) -> Result<MeltQuoteBolt11Response> {
         let mut quote = self
             .spent
             .melt_quote(quote_id)?
+            .filter(|q| q.method == "bolt11")
             .ok_or_else(|| MintError::QuoteNotFound(quote_id.into()))?;
         // Recovery: finalization after the settle commit (change signing,
         // backing release, receipt) is idempotent, so a settled quote is
@@ -584,20 +1009,7 @@ impl MintBackend {
                 }
             }
         }
-        Ok(MeltQuoteBolt11Response {
-            quote: quote_id.into(),
-            amount: quote.amount_sat,
-            fee_reserve: quote.fee_reserve_sat,
-            unit: "sat".into(),
-            state: public_melt_state(quote.state),
-            expiry: quote.expiry,
-            payment_preimage: quote.preimage,
-            change: if quote.change_signatures.is_empty() {
-                None
-            } else {
-                Some(quote.change_signatures)
-            },
-        })
+        Ok(Self::melt_quote_bolt11_body(&quote))
     }
 
     /// NUT-05 melt as reserve -> settle | release (docs/reserve-settle-receipts.md).
@@ -610,25 +1022,74 @@ impl MintBackend {
     /// until an operator reconciles it with
     /// [`Self::reconcile_release_reserved_melt`].
     pub async fn melt(&self, req: MeltBolt11Request) -> Result<MeltBolt11Response> {
+        self.melt_internal(
+            &req.quote,
+            &req.inputs,
+            req.outputs.as_deref(),
+            req.token_ids.as_deref(),
+            "bolt11",
+        )
+        .await
+    }
+
+    /// NUT-25 `POST /v1/melt/bolt12`: the same reserve -> settle | release
+    /// flow; NUT-08 change works identically.
+    pub async fn melt_bolt12(&self, req: MeltBolt12Request) -> Result<MeltBolt12Response> {
+        let resp = self
+            .melt_internal(
+                &req.quote,
+                &req.inputs,
+                req.outputs.as_deref(),
+                None,
+                "bolt12",
+            )
+            .await?;
         let quote = self
             .spent
             .melt_quote(&req.quote)?
             .ok_or_else(|| MintError::QuoteNotFound(req.quote.clone()))?;
+        Ok(MeltBolt12Response {
+            quote: req.quote.clone(),
+            request: quote.request.clone(),
+            amount: quote.amount_sat,
+            unit: "sat".into(),
+            method: "bolt12".into(),
+            fee_reserve: quote.fee_reserve_sat,
+            state: resp.state,
+            expiry: quote.expiry,
+            payment_preimage: resp.payment_preimage,
+            change: resp.change,
+        })
+    }
+
+    async fn melt_internal(
+        &self,
+        quote_id: &str,
+        inputs: &[Proof],
+        outputs: Option<&[BlindedMessage]>,
+        token_ids: Option<&[String]>,
+        method: &str,
+    ) -> Result<MeltBolt11Response> {
+        let quote = self
+            .spent
+            .melt_quote(quote_id)?
+            .filter(|q| q.method == method)
+            .ok_or_else(|| MintError::QuoteNotFound(quote_id.to_string()))?;
         if Self::now() > quote.expiry {
             return Err(MintError::InvalidRequest(format!(
                 "quote expired: {}",
-                req.quote
+                quote_id
             )));
         }
 
         // NUT-08 blank outputs are validated up front so a malformed request
         // changes no state; the amounts are imprinted by the mint at settle.
-        let blank_outputs = req.outputs.clone().unwrap_or_default();
+        let blank_outputs = outputs.map(|o| o.to_vec()).unwrap_or_default();
         self.validate_blank_outputs(&blank_outputs)?;
         // User-supplied backing tokens are validated before any state
         // change or payout: an unknown token id fails the request here,
         // not the post-settle release.
-        if let Some(ids) = &req.token_ids {
+        if let Some(ids) = token_ids {
             for id in ids {
                 if self.inventory.get_mapping(id)?.is_none() {
                     return Err(MintError::MappingNotFound(id.clone()));
@@ -638,7 +1099,7 @@ impl MintBackend {
 
         // Verify before reserving so an invalid or undersized request changes
         // no state.
-        let input_total = self.verify_inputs(&req.inputs).await?;
+        let input_total = self.verify_inputs(inputs).await?;
         if input_total < quote.amount_sat + quote.fee_reserve_sat {
             return Err(MintError::Unbalanced {
                 inputs: input_total,
@@ -650,14 +1111,16 @@ impl MintBackend {
         // change outputs persisted, atomically. Rejects already-spent/reserved
         // proofs, non-UNPAID quotes, and a second in-flight or already-settled
         // payout for the same invoice.
-        let reserve_token_ids = req.token_ids.clone().unwrap_or_default();
+        let reserve_token_ids = token_ids.map(|t| t.to_vec()).unwrap_or_default();
         let attempted_before = self.spent.reserve_melt(
-            &req.quote,
+            quote_id,
             &self.active_keyset_id(),
-            &req.inputs,
+            inputs,
             &blank_outputs,
             &reserve_token_ids,
         )?;
+        self.notify_proof_states(inputs, ProofStateKind::Pending);
+        self.notify_melt_quote(quote_id);
 
         let payout = if self.config.melt_uses_live_payout() {
             self.ark
@@ -678,25 +1141,27 @@ impl MintBackend {
             Ok(payout) => {
                 // Settle: burn the reserved inputs, then record the burns.
                 self.spent
-                    .settle_melt(&req.quote, &payout.preimage, payout.fee_paid_sat)?;
-                self.record_melt_burns(&req.inputs)?;
+                    .settle_melt(quote_id, &payout.preimage, payout.fee_paid_sat)?;
+                self.record_melt_burns(inputs)?;
                 // Wallet-critical: the NUT-08 change must be signed. If
                 // this fails the payout already settled and the inputs stay
                 // burned; the quote check endpoint completes it.
-                self.ensure_melt_change(&req.quote).await?;
+                self.ensure_melt_change(quote_id).await?;
                 // Operator bookkeeping (backing release, receipt) never
                 // blocks the wallet's change: failures leave a pending
                 // status retried by quote checks and the startup sweep.
-                if let Err(e) = self.finalize_melt_bookkeeping(&req.quote) {
+                if let Err(e) = self.finalize_melt_bookkeeping(quote_id) {
                     tracing::error!(
-                        quote = %req.quote,
+                        quote = %quote_id,
                         error = %e,
                         "melt finalization pending: backing release or receipt incomplete; will retry"
                     );
                 }
-                let change = self.spent.change_signatures(&req.quote)?;
+                let change = self.spent.change_signatures(quote_id)?;
+                self.notify_proof_states(inputs, ProofStateKind::Spent);
+                self.notify_melt_quote(quote_id);
                 Ok(MeltBolt11Response {
-                    quote: req.quote,
+                    quote: quote_id.to_string(),
                     state: QuoteState::Paid,
                     payment_preimage: Some(payout.preimage),
                     change: if change.is_empty() {
@@ -709,10 +1174,12 @@ impl MintBackend {
             Err(e) if payout_error_is_releasable(&e) => {
                 // The payout never started or definitively failed: release the
                 // reservation so the inputs are spendable again.
-                self.spent.release_melt(&req.quote)?;
+                self.spent.release_melt(quote_id)?;
+                self.notify_proof_states(inputs, ProofStateKind::Unspent);
+                self.notify_melt_quote(quote_id);
                 if let Err(err) = self.issue_receipt(
                     "melt",
-                    &req.quote,
+                    quote_id,
                     quote.amount_sat,
                     None,
                     Some(0),
@@ -729,7 +1196,7 @@ impl MintBackend {
                 // have completed: hold the reservation, charge nothing,
                 // release nothing, until reconciled.
                 tracing::warn!(
-                    quote = %req.quote,
+                    quote = %quote_id,
                     error = %e,
                     "melt payout outcome unknown; reservation held for reconciliation"
                 );
@@ -753,7 +1220,16 @@ impl MintBackend {
             .melt_quote(quote_id)?
             .ok_or_else(|| MintError::QuoteNotFound(quote_id.into()))?;
         self.spent.release_melt(quote_id)?;
-        self.issue_receipt("melt", quote_id, quote.amount_sat, None, Some(0), None, "released")?;
+        self.issue_receipt(
+            "melt",
+            quote_id,
+            quote.amount_sat,
+            None,
+            Some(0),
+            None,
+            "released",
+        )?;
+        self.notify_melt_quote(quote_id);
         Ok(())
     }
 
@@ -804,6 +1280,7 @@ impl MintBackend {
         // endpoint. A wallet that sent no blank outputs opted out of
         // change; the surplus stays with the mint.
         self.finalize_settled_melt(quote_id).await?;
+        self.notify_melt_quote(quote_id);
         Ok(())
     }
 
@@ -1093,13 +1570,19 @@ impl MintBackend {
         let mut recovered = 0;
         for receipt in self.receipts.all_receipts()? {
             if !self.pol.has_receipt_event(&receipt.receipt_hash)? {
-                self.pol
-                    .record_receipt(&receipt.keyset_id, &receipt.receipt_hash, &receipt.kind)?;
+                self.pol.record_receipt(
+                    &receipt.keyset_id,
+                    &receipt.receipt_hash,
+                    &receipt.kind,
+                )?;
                 recovered += 1;
             }
         }
         if recovered > 0 {
-            tracing::warn!(recovered, "re-anchored receipts missing their PoL epoch event");
+            tracing::warn!(
+                recovered,
+                "re-anchored receipts missing their PoL epoch event"
+            );
         }
         Ok(recovered)
     }
@@ -1141,6 +1624,7 @@ impl MintBackend {
             })?;
         }
         self.verify_and_spend_inputs(&req.inputs).await?;
+        self.notify_proof_states(&req.inputs, ProofStateKind::Spent);
         let signatures = self.signer.blind_sign(&req.outputs).await?;
         Ok(SwapResponse { signatures })
     }
@@ -1360,6 +1844,75 @@ fn decompose_pow2(mut amount: u64) -> Vec<u64> {
 /// reports PAID; RELEASED reports UNPAID because the inputs are spendable
 /// again, though the released quote itself is terminal and a retry needs a
 /// fresh quote.
+/// Canonical minimal big-endian encoding of an amount (NUT-20): no leading
+/// zero bytes, zero is the empty byte string.
+fn minimal_be_bytes(amount: u64) -> Vec<u8> {
+    if amount == 0 {
+        return Vec::new();
+    }
+    let bytes = amount.to_be_bytes();
+    let first = bytes.iter().position(|b| *b != 0).unwrap();
+    bytes[first..].to_vec()
+}
+
+/// NUT-20 `msg_to_sign`: commits to the quote id and every output in order.
+pub fn mint_quote_sig_message(quote_id: &str, outputs: &[BlindedMessage]) -> Result<Vec<u8>> {
+    let mut msg = b"Cashu_MintQuoteSig_v1".to_vec();
+    let quote = quote_id.as_bytes();
+    msg.extend_from_slice(&(quote.len() as u32).to_be_bytes());
+    msg.extend_from_slice(quote);
+    for o in outputs {
+        let amount = minimal_be_bytes(o.amount);
+        msg.extend_from_slice(&(amount.len() as u32).to_be_bytes());
+        msg.extend_from_slice(&amount);
+        let b =
+            hex::decode(&o.b).map_err(|e| MintError::InvalidRequest(format!("invalid B_: {e}")))?;
+        msg.extend_from_slice(&(b.len() as u32).to_be_bytes());
+        msg.extend_from_slice(&b);
+    }
+    Ok(msg)
+}
+
+/// NUT-20: the locking pubkey is a compressed secp256k1 key (33 bytes, hex).
+fn validate_nut20_pubkey(pubkey: &str) -> Result<()> {
+    let bytes = hex::decode(pubkey).map_err(|_| MintError::MintQuotePubkeyInvalid)?;
+    let ok = bytes.len() == 33 && (bytes[0] == 0x02 || bytes[0] == 0x03);
+    if !ok {
+        return Err(MintError::MintQuotePubkeyInvalid);
+    }
+    // The x-only half must lift to a curve point.
+    let x: [u8; 32] = bytes[1..33].try_into().unwrap();
+    k256::schnorr::VerifyingKey::from_bytes(&x).map_err(|_| MintError::MintQuotePubkeyInvalid)?;
+    Ok(())
+}
+
+/// NUT-20: verify a BIP-340 Schnorr signature over `SHA-256(msg_to_sign)`
+/// against the quote's locking pubkey.
+pub fn verify_mint_quote_signature(
+    quote_id: &str,
+    outputs: &[BlindedMessage],
+    pubkey: &str,
+    signature: &str,
+) -> Result<()> {
+    use k256::schnorr::signature::Verifier;
+    let pk = hex::decode(pubkey).map_err(|_| MintError::MintQuotePubkeyInvalid)?;
+    if pk.len() != 33 {
+        return Err(MintError::MintQuotePubkeyInvalid);
+    }
+    let x: [u8; 32] = pk[1..33]
+        .try_into()
+        .map_err(|_| MintError::MintQuotePubkeyInvalid)?;
+    let vk = k256::schnorr::VerifyingKey::from_bytes(&x)
+        .map_err(|_| MintError::MintQuotePubkeyInvalid)?;
+    let sig_bytes = hex::decode(signature).map_err(|_| MintError::MintQuoteSignatureInvalid)?;
+    let sig = k256::schnorr::Signature::try_from(sig_bytes.as_slice())
+        .map_err(|_| MintError::MintQuoteSignatureInvalid)?;
+    let msg = mint_quote_sig_message(quote_id, outputs)?;
+    let digest = Sha256::digest(&msg);
+    vk.verify(digest.as_slice(), &sig)
+        .map_err(|_| MintError::MintQuoteSignatureInvalid)
+}
+
 fn public_melt_state(state: MeltQuoteState) -> QuoteState {
     match state {
         MeltQuoteState::Unpaid | MeltQuoteState::Released => QuoteState::Unpaid,
@@ -1470,6 +2023,8 @@ mod tests {
         // 1. Mint quote + issue.
         let quote = b
             .mint_quote(MintQuoteBolt11Request {
+                description: None,
+                pubkey: None,
                 amount: 1000,
                 unit: "sat".into(),
             })
@@ -1479,6 +2034,7 @@ mod tests {
 
         let minted = b
             .mint(MintBolt11Request {
+                signature: None,
                 quote: quote.quote.clone(),
                 outputs: outputs_for(1000, "mint"),
             })
@@ -1496,6 +2052,7 @@ mod tests {
         // Double-issue rejected.
         let err = b
             .mint(MintBolt11Request {
+                signature: None,
                 quote: quote.quote.clone(),
                 outputs: outputs_for(1000, "mint"),
             })
@@ -1531,6 +2088,7 @@ mod tests {
         // request length: "lnbc1" -> 5 * 100 = 500 sat + fee reserve.
         let melt_quote = b
             .melt_quote(MeltQuoteBolt11Request {
+                options: None,
                 request: "lnbc1".into(),
                 unit: "sat".into(),
             })
@@ -1561,12 +2119,15 @@ mod tests {
 
         let quote = b
             .mint_quote(MintQuoteBolt11Request {
+                description: None,
+                pubkey: None,
                 amount: 64,
                 unit: "sat".into(),
             })
             .await
             .unwrap();
         b.mint(MintBolt11Request {
+            signature: None,
             quote: quote.quote,
             outputs: outputs_for(64, "board"),
         })
@@ -1583,6 +2144,8 @@ mod tests {
         let b = backend();
         let quote = b
             .mint_quote(MintQuoteBolt11Request {
+                description: None,
+                pubkey: None,
                 amount: 100,
                 unit: "sat".into(),
             })
@@ -1590,6 +2153,7 @@ mod tests {
             .unwrap();
         let err = b
             .mint(MintBolt11Request {
+                signature: None,
                 quote: quote.quote,
                 outputs: outputs_for(99, "unbal"),
             })
@@ -1603,12 +2167,15 @@ mod tests {
         let b = backend();
         let quote = b
             .mint_quote(MintQuoteBolt11Request {
+                description: None,
+                pubkey: None,
                 amount: 32,
                 unit: "sat".into(),
             })
             .await
             .unwrap();
         b.mint(MintBolt11Request {
+            signature: None,
             quote: quote.quote.clone(),
             outputs: outputs_for(32, "exit"),
         })
@@ -1628,12 +2195,15 @@ mod tests {
         let b = backend();
         let quote = b
             .mint_quote(MintQuoteBolt11Request {
+                description: None,
+                pubkey: None,
                 amount: 128,
                 unit: "sat".into(),
             })
             .await
             .unwrap();
         b.mint(MintBolt11Request {
+            signature: None,
             quote: quote.quote.clone(),
             outputs: outputs_for(128, "tr"),
         })
@@ -1667,12 +2237,15 @@ mod tests {
 
         let quote_a = b
             .mint_quote(MintQuoteBolt11Request {
+                description: None,
+                pubkey: None,
                 amount: 64,
                 unit: "sat".into(),
             })
             .await
             .unwrap();
         b.mint(MintBolt11Request {
+            signature: None,
             quote: quote_a.quote.clone(),
             outputs: outputs_for(64, "a"),
         })
@@ -1681,6 +2254,8 @@ mod tests {
 
         let quote_b = b
             .mint_quote(MintQuoteBolt11Request {
+                description: None,
+                pubkey: None,
                 amount: 512,
                 unit: "sat".into(),
             })
@@ -1688,6 +2263,7 @@ mod tests {
             .unwrap();
         let minted_b = b
             .mint(MintBolt11Request {
+                signature: None,
                 quote: quote_b.quote.clone(),
                 outputs: outputs_for(512, "b"),
             })
@@ -1696,6 +2272,7 @@ mod tests {
 
         let melt_quote = b
             .melt_quote(MeltQuoteBolt11Request {
+                options: None,
                 request: "lnbc1".into(),
                 unit: "sat".into(),
             })
@@ -1740,6 +2317,8 @@ mod tests {
 
         let quote = b
             .mint_quote(MintQuoteBolt11Request {
+                description: None,
+                pubkey: None,
                 amount: 64,
                 unit: "sat".into(),
             })
@@ -1747,6 +2326,7 @@ mod tests {
             .unwrap();
         let minted = b
             .mint(MintBolt11Request {
+                signature: None,
                 quote: quote.quote,
                 outputs: outputs_for(64, "persist"),
             })
@@ -1911,6 +2491,8 @@ mod tests {
     async fn mint_proofs(b: &MintBackend, tag: &str) -> Vec<Proof> {
         let quote = b
             .mint_quote(MintQuoteBolt11Request {
+                description: None,
+                pubkey: None,
                 amount: 1024,
                 unit: "sat".into(),
             })
@@ -1918,6 +2500,7 @@ mod tests {
             .unwrap();
         let minted = b
             .mint(MintBolt11Request {
+                signature: None,
                 quote: quote.quote,
                 outputs: outputs_for(1024, tag),
             })
@@ -1928,6 +2511,7 @@ mod tests {
 
     async fn melt_quote_500(b: &MintBackend) -> MeltQuoteBolt11Response {
         b.melt_quote(MeltQuoteBolt11Request {
+            options: None,
             request: test_invoice(500),
             unit: "sat".into(),
         })
@@ -2027,7 +2611,8 @@ mod tests {
 
         // After (simulated) out-of-band verification that the payout
         // definitively failed, the operator releases the reservation.
-        b.reconcile_release_reserved_melt(&melt_quote.quote).unwrap();
+        b.reconcile_release_reserved_melt(&melt_quote.quote)
+            .unwrap();
         let q = b.get_melt_quote(&melt_quote.quote).await.unwrap();
         assert_eq!(q.state, QuoteState::Unpaid);
         let swapped = b
@@ -2137,6 +2722,7 @@ mod tests {
         let proofs = mint_proofs(&b, "stl").await;
         let melt_quote = b
             .melt_quote(MeltQuoteBolt11Request {
+                options: None,
                 request: "lnbc1".into(),
                 unit: "sat".into(),
             })
@@ -2245,6 +2831,7 @@ mod tests {
         let invoice = test_invoice(500);
         let quote_a = b
             .melt_quote(MeltQuoteBolt11Request {
+                options: None,
                 request: invoice.clone(),
                 unit: "sat".into(),
             })
@@ -2252,6 +2839,7 @@ mod tests {
             .unwrap();
         let quote_b = b
             .melt_quote(MeltQuoteBolt11Request {
+                options: None,
                 request: invoice,
                 unit: "sat".into(),
             })
@@ -2318,6 +2906,7 @@ mod tests {
         let invoice = test_invoice(500);
         let quote = b
             .melt_quote(MeltQuoteBolt11Request {
+                options: None,
                 request: invoice.clone(),
                 unit: "sat".into(),
             })
@@ -2336,6 +2925,7 @@ mod tests {
 
         let err = b
             .melt_quote(MeltQuoteBolt11Request {
+                options: None,
                 request: invoice,
                 unit: "sat".into(),
             })
@@ -2374,6 +2964,7 @@ mod tests {
                 let proofs = mint_proofs(&b, &tag).await;
                 let quote = b
                     .melt_quote(MeltQuoteBolt11Request {
+                        options: None,
                         request: format!("lnbc1{i}"),
                         unit: "sat".into(),
                     })
@@ -2397,6 +2988,7 @@ mod tests {
         let proofs = mint_proofs(&b, "ccd").await;
         let quote = b
             .melt_quote(MeltQuoteBolt11Request {
+                options: None,
                 request: "lnbc1x".into(),
                 unit: "sat".into(),
             })
@@ -2450,6 +3042,7 @@ mod tests {
         let invoice = test_invoice(500);
         let quote_a = b
             .melt_quote(MeltQuoteBolt11Request {
+                options: None,
                 request: invoice.clone(),
                 unit: "sat".into(),
             })
@@ -2457,6 +3050,7 @@ mod tests {
             .unwrap();
         let quote_b = b
             .melt_quote(MeltQuoteBolt11Request {
+                options: None,
                 request: invoice,
                 unit: "sat".into(),
             })
@@ -2562,6 +3156,7 @@ mod tests {
         let proofs = mint_proofs(&b, "rec").await;
         let melt_quote = b
             .melt_quote(MeltQuoteBolt11Request {
+                options: None,
                 request: "lnbc1".into(),
                 unit: "sat".into(),
             })
@@ -2617,6 +3212,8 @@ mod tests {
         );
         let quote_b = b
             .mint_quote(MintQuoteBolt11Request {
+                description: None,
+                pubkey: None,
                 amount: 1024,
                 unit: "sat".into(),
             })
@@ -2624,6 +3221,7 @@ mod tests {
             .unwrap();
         let minted = b
             .mint(MintBolt11Request {
+                signature: None,
                 quote: quote_b.quote.clone(),
                 outputs: outputs_for(1024, "net"),
             })
@@ -2632,6 +3230,7 @@ mod tests {
         let proofs = proofs_from(&minted.signatures);
         let melt_quote = b
             .melt_quote(MeltQuoteBolt11Request {
+                options: None,
                 request: "lnbc1".into(),
                 unit: "sat".into(),
             })
@@ -2682,6 +3281,8 @@ mod tests {
         );
         let quote_b = b
             .mint_quote(MintQuoteBolt11Request {
+                description: None,
+                pubkey: None,
                 amount: 1024,
                 unit: "sat".into(),
             })
@@ -2689,6 +3290,7 @@ mod tests {
             .unwrap();
         let minted = b
             .mint(MintBolt11Request {
+                signature: None,
                 quote: quote_b.quote.clone(),
                 outputs: outputs_for(1024, "rnb"),
             })
@@ -2709,10 +3311,7 @@ mod tests {
             .await
             .unwrap();
         let q = b.get_melt_quote(&melt_quote.quote).await.unwrap();
-        assert_eq!(
-            q.change.unwrap().iter().map(|c| c.amount).sum::<u64>(),
-            524
-        );
+        assert_eq!(q.change.unwrap().iter().map(|c| c.amount).sum::<u64>(), 524);
         // Net burn 500 sat released; the change's 524 sat of backing stays.
         assert!(b.token_vtxo(&quote_b.quote).await.is_ok());
         assert_eq!(b.pol_status().unwrap().outstanding_sat, 524);
@@ -2726,6 +3325,7 @@ mod tests {
         let proofs = mint_proofs(&b, "ffn").await;
         let melt_quote = b
             .melt_quote(MeltQuoteBolt11Request {
+                options: None,
                 request: "lnbc1".into(),
                 unit: "sat".into(),
             })
@@ -2743,7 +3343,11 @@ mod tests {
         b.spent
             .settle_melt(&melt_quote.quote, &hex::encode(TEST_PREIMAGE), None)
             .unwrap();
-        assert!(b.receipts_for_quote(&melt_quote.quote).unwrap().receipts.is_empty());
+        assert!(b
+            .receipts_for_quote(&melt_quote.quote)
+            .unwrap()
+            .receipts
+            .is_empty());
         assert!(
             !b.spent
                 .melt_quote(&melt_quote.quote)
@@ -2753,10 +3357,7 @@ mod tests {
         );
 
         let q = b.get_melt_quote(&melt_quote.quote).await.unwrap();
-        assert_eq!(
-            q.change.unwrap().iter().map(|c| c.amount).sum::<u64>(),
-            524
-        );
+        assert_eq!(q.change.unwrap().iter().map(|c| c.amount).sum::<u64>(), 524);
         assert!(
             b.spent
                 .melt_quote(&melt_quote.quote)
@@ -2771,7 +3372,10 @@ mod tests {
         // Second pass: nothing new, no duplicate receipt.
         b.get_melt_quote(&melt_quote.quote).await.unwrap();
         assert_eq!(
-            b.receipts_for_quote(&melt_quote.quote).unwrap().receipts.len(),
+            b.receipts_for_quote(&melt_quote.quote)
+                .unwrap()
+                .receipts
+                .len(),
             1
         );
     }
@@ -2784,6 +3388,7 @@ mod tests {
         let proofs = mint_proofs(&b, "ccr").await;
         let melt_quote = b
             .melt_quote(MeltQuoteBolt11Request {
+                options: None,
                 request: "lnbc1".into(),
                 unit: "sat".into(),
             })
@@ -2814,7 +3419,10 @@ mod tests {
         );
         assert_eq!(b.pol_status().unwrap().outstanding_sat, before + 524);
         assert_eq!(
-            b.receipts_for_quote(&melt_quote.quote).unwrap().receipts.len(),
+            b.receipts_for_quote(&melt_quote.quote)
+                .unwrap()
+                .receipts
+                .len(),
             1
         );
     }
@@ -2828,10 +3436,7 @@ mod tests {
         let (_token, melt_quote) = crash_settled_token_backed(&b, "cn1").await;
         assert_eq!(b.inventory().total_allocated_msat().unwrap(), 1_024_000);
 
-        let (r1, r2) = tokio::join!(
-            b.get_melt_quote(&melt_quote),
-            b.get_melt_quote(&melt_quote)
-        );
+        let (r1, r2) = tokio::join!(b.get_melt_quote(&melt_quote), b.get_melt_quote(&melt_quote));
         let (q1, q2) = (r1.unwrap(), r2.unwrap());
         assert_eq!(
             serde_json::to_string(&q1.change).unwrap(),
@@ -2842,10 +3447,7 @@ mod tests {
         // A repeated finalization releases nothing more.
         b.get_melt_quote(&melt_quote).await.unwrap();
         assert_eq!(b.inventory().total_allocated_msat().unwrap(), 524_000);
-        assert_eq!(
-            b.receipts_for_quote(&melt_quote).unwrap().receipts.len(),
-            1
-        );
+        assert_eq!(b.receipts_for_quote(&melt_quote).unwrap().receipts.len(), 1);
     }
 
     #[tokio::test]
@@ -2880,10 +3482,7 @@ mod tests {
                 .unwrap()
                 .backing_released
         );
-        assert_eq!(
-            b.receipts_for_quote(&melt_quote).unwrap().receipts.len(),
-            1
-        );
+        assert_eq!(b.receipts_for_quote(&melt_quote).unwrap().receipts.len(), 1);
     }
 
     #[tokio::test]
@@ -2897,6 +3496,7 @@ mod tests {
         let proofs = mint_proofs(&b, "bkf").await;
         let melt_quote = b
             .melt_quote(MeltQuoteBolt11Request {
+                options: None,
                 request: "lnbc1".into(),
                 unit: "sat".into(),
             })
@@ -2916,10 +3516,7 @@ mod tests {
             .unwrap();
 
         let q = b.get_melt_quote(&melt_quote.quote).await.unwrap();
-        assert_eq!(
-            q.change.unwrap().iter().map(|c| c.amount).sum::<u64>(),
-            524
-        );
+        assert_eq!(q.change.unwrap().iter().map(|c| c.amount).sum::<u64>(), 524);
         // Bookkeeping stays pending (no flag, no receipt) and the sweep
         // cannot complete it - none of which blocks the wallet's change.
         assert!(
@@ -2947,6 +3544,7 @@ mod tests {
         let proofs = mint_proofs(&b, "utx").await;
         let melt_quote = b
             .melt_quote(MeltQuoteBolt11Request {
+                options: None,
                 request: "lnbc1".into(),
                 unit: "sat".into(),
             })
@@ -2991,7 +3589,11 @@ mod tests {
         let quote = b.spent.melt_quote(&melt_quote).unwrap().unwrap();
         assert!(quote.backing_released);
         assert_eq!(
-            quote.change_signatures.iter().map(|c| c.amount).sum::<u64>(),
+            quote
+                .change_signatures
+                .iter()
+                .map(|c| c.amount)
+                .sum::<u64>(),
             524
         );
         assert_eq!(b.inventory().total_allocated_msat().unwrap(), 524_000);
@@ -3028,13 +3630,7 @@ mod tests {
         let proofs = mint_proofs(&b, "rlf").await;
         let melt_quote = melt_quote_500(&b).await;
         b.spent
-            .reserve_melt(
-                &melt_quote.quote,
-                &b.active_keyset_id(),
-                &proofs,
-                &[],
-                &[],
-            )
+            .reserve_melt(&melt_quote.quote, &b.active_keyset_id(), &proofs, &[], &[])
             .unwrap();
         b.spent.release_melt(&melt_quote.quote).unwrap();
 
@@ -3072,16 +3668,14 @@ mod tests {
         let proofs = mint_proofs(&b, "crl").await;
         let melt_quote = melt_quote_500(&b).await;
         b.spent
-            .reserve_melt(
-                &melt_quote.quote,
-                &b.active_keyset_id(),
-                &proofs,
-                &[],
-                &[],
-            )
+            .reserve_melt(&melt_quote.quote, &b.active_keyset_id(), &proofs, &[], &[])
             .unwrap();
         b.spent.release_melt(&melt_quote.quote).unwrap();
-        assert!(b.receipts_for_quote(&melt_quote.quote).unwrap().receipts.is_empty());
+        assert!(b
+            .receipts_for_quote(&melt_quote.quote)
+            .unwrap()
+            .receipts
+            .is_empty());
 
         let q = b.get_melt_quote(&melt_quote.quote).await.unwrap();
         // A released quote reports Unpaid publicly (NUT-05 has no
@@ -3092,7 +3686,10 @@ mod tests {
         assert_eq!(receipts[0].outcome, "released");
         b.get_melt_quote(&melt_quote.quote).await.unwrap();
         assert_eq!(
-            b.receipts_for_quote(&melt_quote.quote).unwrap().receipts.len(),
+            b.receipts_for_quote(&melt_quote.quote)
+                .unwrap()
+                .receipts
+                .len(),
             1
         );
     }
@@ -3176,6 +3773,8 @@ mod tests {
     async fn crash_settled_token_backed(b: &MintBackend, tag: &str) -> (String, String) {
         let quote_b = b
             .mint_quote(MintQuoteBolt11Request {
+                description: None,
+                pubkey: None,
                 amount: 1024,
                 unit: "sat".into(),
             })
@@ -3183,6 +3782,7 @@ mod tests {
             .unwrap();
         let minted = b
             .mint(MintBolt11Request {
+                signature: None,
                 quote: quote_b.quote.clone(),
                 outputs: outputs_for(1024, tag),
             })
@@ -3191,6 +3791,7 @@ mod tests {
         let proofs = proofs_from(&minted.signatures);
         let melt_quote = b
             .melt_quote(MeltQuoteBolt11Request {
+                options: None,
                 request: "lnbc1".into(),
                 unit: "sat".into(),
             })
@@ -3292,6 +3893,7 @@ mod tests {
         let proofs = mint_proofs(&b, "cng").await;
         let melt_quote = b
             .melt_quote(MeltQuoteBolt11Request {
+                options: None,
                 request: "lnbc1".into(),
                 unit: "sat".into(),
             })
@@ -3396,6 +3998,7 @@ mod tests {
         let proofs = mint_proofs(&b, "noc").await;
         let melt_quote = b
             .melt_quote(MeltQuoteBolt11Request {
+                options: None,
                 request: "lnbc1".into(),
                 unit: "sat".into(),
             })
@@ -3427,6 +4030,7 @@ mod tests {
         let proofs = mint_proofs(&b, "bad").await;
         let melt_quote = b
             .melt_quote(MeltQuoteBolt11Request {
+                options: None,
                 request: "lnbc1".into(),
                 unit: "sat".into(),
             })
@@ -3458,6 +4062,8 @@ mod tests {
         let b = backend();
         let mint_quote = b
             .mint_quote(MintQuoteBolt11Request {
+                description: None,
+                pubkey: None,
                 amount: 1024,
                 unit: "sat".into(),
             })
@@ -3465,6 +4071,7 @@ mod tests {
             .unwrap();
         let minted = b
             .mint(MintBolt11Request {
+                signature: None,
                 quote: mint_quote.quote.clone(),
                 outputs: outputs_for(1024, "chn"),
             })
@@ -3485,6 +4092,7 @@ mod tests {
 
         let melt_quote = b
             .melt_quote(MeltQuoteBolt11Request {
+                options: None,
                 request: "lnbc1".into(),
                 unit: "sat".into(),
             })

@@ -91,6 +91,50 @@ pub struct BlindSignature {
     /// Blinded signature point `C_` (hex).
     #[serde(rename = "C_")]
     pub c: String,
+    /// NUT-12 DLEQ proof that `C_` was signed with the keyset key. Absent in
+    /// mock signing mode, where signatures are not real curve points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dleq: Option<DleqProof>,
+}
+
+/// NUT-12 `DLEQ` proof on a blind signature: `e` and `s` as 32-byte hex.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DleqProof {
+    pub e: String,
+    pub s: String,
+}
+
+/// NUT-07 `POST /v1/checkstate` request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckStateRequest {
+    /// `Y = hash_to_curve(secret)` of each proof to check (hex).
+    #[serde(rename = "Ys")]
+    pub ys: Vec<String>,
+}
+
+/// NUT-07 proof state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum ProofStateKind {
+    Unspent,
+    Pending,
+    Spent,
+}
+
+/// NUT-07 per-proof state entry.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProofState {
+    #[serde(rename = "Y")]
+    pub y: String,
+    pub state: ProofStateKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub witness: Option<String>,
+}
+
+/// NUT-07 `POST /v1/checkstate` response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CheckStateResponse {
+    pub states: Vec<ProofState>,
 }
 
 /// NUT-00 `Proof`: an unblinded token presented for melt/swap.
@@ -114,6 +158,13 @@ pub struct Proof {
 pub struct MintQuoteBolt11Request {
     pub amount: u64,
     pub unit: String,
+    /// NUT-04 description (optional).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// NUT-20 locking pubkey (optional for bolt11): when set, minting
+    /// requires a BIP-340 signature over the quote id and outputs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pubkey: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -178,6 +229,9 @@ pub struct MintQuoteBolt11Response {
 pub struct MintBolt11Request {
     pub quote: String,
     pub outputs: Vec<BlindedMessage>,
+    /// NUT-20 signature; required when the quote was created with a pubkey.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,6 +248,22 @@ pub struct MeltQuoteBolt11Request {
     /// bolt11 invoice (or, for Ark offboarding, an `ark:` address in future).
     pub request: String,
     pub unit: String,
+    /// NUT-15 payment options (multi-path partial amount).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<MeltQuoteOptions>,
+}
+
+/// NUT-15 `options` on a melt quote request.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MeltQuoteOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mpp: Option<MppOptions>,
+}
+
+/// NUT-15 partial multi-path payment: `amount` in millisatoshis.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MppOptions {
+    pub amount: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -498,4 +568,145 @@ pub struct PolOtsResponse {
     pub proof_hex: String,
     pub calendar_url: String,
     pub stamped_at: u64,
+}
+
+// ---------------------------------------------------------------------------
+// NUT-25 BOLT12 payment method
+// ---------------------------------------------------------------------------
+
+/// NUT-25 `POST /v1/mint/quote/bolt12` request. `amount` may be null for an
+/// amountless offer; the NUT-20 locking `pubkey` is mandatory.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MintQuoteBolt12Request {
+    pub amount: Option<u64>,
+    pub unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub pubkey: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MintQuoteBolt12Response {
+    pub quote: String,
+    /// The bolt12 offer (mocked in the scaffold).
+    pub request: String,
+    pub amount: Option<u64>,
+    pub unit: String,
+    pub method: String,
+    pub state: QuoteState,
+    pub expiry: Option<u64>,
+    pub pubkey: String,
+    pub amount_paid: u64,
+    pub amount_issued: u64,
+    pub updated_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MintBolt12Request {
+    pub quote: String,
+    pub outputs: Vec<BlindedMessage>,
+    /// NUT-20 signature; mandatory for bolt12 quotes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
+}
+
+/// NUT-25 `POST /v1/melt/quote/bolt12` request: `request` is the bolt12
+/// offer to pay; amountless offers carry the amount in `options`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeltQuoteBolt12Request {
+    pub request: String,
+    pub unit: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<AmountlessOptions>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AmountlessOptions {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub amountless: Option<AmountlessAmount>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AmountlessAmount {
+    pub amount_msat: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeltQuoteBolt12Response {
+    pub quote: String,
+    pub request: String,
+    pub amount: u64,
+    pub unit: String,
+    pub method: String,
+    pub fee_reserve: u64,
+    pub state: QuoteState,
+    pub expiry: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payment_preimage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<Vec<BlindSignature>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeltBolt12Request {
+    pub quote: String,
+    pub inputs: Vec<Proof>,
+    /// NUT-08 blank outputs for fee change (optional).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outputs: Option<Vec<BlindedMessage>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MeltBolt12Response {
+    pub quote: String,
+    pub request: String,
+    pub amount: u64,
+    pub unit: String,
+    pub method: String,
+    pub fee_reserve: u64,
+    pub state: QuoteState,
+    pub expiry: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub payment_preimage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change: Option<Vec<BlindSignature>>,
+}
+
+// ---------------------------------------------------------------------------
+// NUT-17 WebSocket subscriptions
+// ---------------------------------------------------------------------------
+
+/// NUT-17 subscription kinds this mint accepts.
+pub const WS_KINDS: [&str; 5] = [
+    "bolt11_melt_quote",
+    "bolt11_mint_quote",
+    "bolt12_melt_quote",
+    "bolt12_mint_quote",
+    "proof_state",
+];
+
+/// NUT-17 JSON-RPC request from the wallet.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WsRequest {
+    pub jsonrpc: String,
+    pub method: String,
+    #[serde(default)]
+    pub params: serde_json::Value,
+    pub id: i64,
+}
+
+/// NUT-17 `subscribe` params.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WsSubscribeParams {
+    pub kind: String,
+    #[serde(rename = "subId")]
+    pub sub_id: String,
+    pub filters: Vec<String>,
+}
+
+/// NUT-17 `unsubscribe` params.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WsUnsubscribeParams {
+    #[serde(rename = "subId")]
+    pub sub_id: String,
 }

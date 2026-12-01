@@ -9,6 +9,7 @@ pub mod ark_arkade;
 pub mod ark_barkd;
 pub mod ark_client;
 pub mod ark_wallet_http;
+pub mod auth;
 pub mod bitcoin;
 pub mod blind_signer;
 pub mod bolt11_util;
@@ -26,6 +27,7 @@ pub mod tasks;
 pub mod types;
 pub mod vtxo_inventory;
 pub mod vtxo_verify;
+pub mod ws;
 
 pub use config::AppConfig;
 pub use types::KEYSET_ID;
