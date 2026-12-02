@@ -51,6 +51,23 @@ pub enum MintError {
 
     #[error("invalid request: {0}")]
     InvalidRequest(String),
+
+    /// NUT-21: the endpoint is protected and no CAT was presented.
+    #[error("endpoint requires clear auth")]
+    ClearAuthRequired,
+
+    /// NUT-21: the presented CAT failed verification.
+    #[error("clear authentication failed: {0}")]
+    ClearAuthFailed(String),
+
+    /// NUT-20: the quote is locked to a pubkey and the mint request carried
+    /// no valid signature (error 20008).
+    #[error("mint quote locked to pubkey but no valid signature provided")]
+    MintQuoteSignatureInvalid,
+
+    /// NUT-20: the quote requires a valid pubkey (error 20009).
+    #[error("mint quote requires pubkey but none given or invalid pubkey")]
+    MintQuotePubkeyInvalid,
 }
 
 impl MintError {
@@ -63,6 +80,9 @@ impl MintError {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
             MintError::PaymentFailed(_) => StatusCode::BAD_GATEWAY,
+            MintError::ClearAuthRequired | MintError::ClearAuthFailed(_) => {
+                StatusCode::UNAUTHORIZED
+            }
             MintError::InsufficientLiquidity { .. } => StatusCode::SERVICE_UNAVAILABLE,
             _ => StatusCode::BAD_REQUEST,
         }
@@ -78,6 +98,10 @@ impl MintError {
             MintError::Unbalanced { .. } => 11002,
             MintError::QuoteNotPaid(_) => 20001,
             MintError::QuoteAlreadyIssued(_) => 20002,
+            MintError::ClearAuthRequired => 30001,
+            MintError::ClearAuthFailed(_) => 30002,
+            MintError::MintQuoteSignatureInvalid => 20008,
+            MintError::MintQuotePubkeyInvalid => 20009,
             _ => 10000,
         }
     }

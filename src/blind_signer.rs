@@ -9,7 +9,9 @@
 use crate::config::SignatoryConfig;
 use crate::error::{MintError, Result};
 use crate::keyset_cache::{single_key_keyset, MintKeysetState};
-use crate::types::{BlindSignature, BlindedMessage, KeysetInfo, KeysetKeys, Proof, KEYSET_ID};
+use crate::types::{
+    BlindSignature, BlindedMessage, DleqProof, KeysetInfo, KeysetKeys, Proof, KEYSET_ID,
+};
 use async_trait::async_trait;
 use cdk_common::{
     secret::Secret, Amount, BlindedMessage as CdkBlindedMessage, Id, Proof as CdkProof, PublicKey,
@@ -35,7 +37,9 @@ pub fn build_blind_signer(config: &SignatoryConfig) -> Result<Arc<dyn BlindSigne
             let url = config
                 .url
                 .as_ref()
-                .ok_or_else(|| MintError::InvalidRequest("signatory.url required for remote".into()))?
+                .ok_or_else(|| {
+                    MintError::InvalidRequest("signatory.url required for remote".into())
+                })?
                 .clone();
             let tls_dir = config.tls_dir.as_deref();
             tracing::info!(%url, "using remote CDK signatory");
@@ -43,9 +47,13 @@ pub fn build_blind_signer(config: &SignatoryConfig) -> Result<Arc<dyn BlindSigne
         }
         "local" => {
             let secret = std::env::var("SIGNATORY_MINT_SECRET").map_err(|_| {
-                MintError::InvalidRequest("SIGNATORY_MINT_SECRET required for local signatory".into())
+                MintError::InvalidRequest(
+                    "SIGNATORY_MINT_SECRET required for local signatory".into(),
+                )
             })?;
-            tracing::warn!("using LOCAL signatory — dev only; not interoperable with production keysets");
+            tracing::warn!(
+                "using LOCAL signatory — dev only; not interoperable with production keysets"
+            );
             Ok(Arc::new(LocalDhkeSigner::from_hex_secret(&secret)?))
         }
         other => Err(MintError::InvalidRequest(format!(
@@ -85,6 +93,7 @@ fn mock_blind_sign(output: &BlindedMessage) -> BlindSignature {
         amount: output.amount,
         id: output.id.clone(),
         c: hex::encode(hasher.finalize()),
+        dleq: None,
     }
 }
 
@@ -191,8 +200,9 @@ pub struct LocalDhkeSigner {
 
 impl LocalDhkeSigner {
     pub fn from_hex_secret(hex_secret: &str) -> Result<Self> {
-        let secret = cdk_common::SecretKey::from_str(hex_secret)
-            .map_err(|e| MintError::InvalidRequest(format!("invalid SIGNATORY_MINT_SECRET: {e}")))?;
+        let secret = cdk_common::SecretKey::from_str(hex_secret).map_err(|e| {
+            MintError::InvalidRequest(format!("invalid SIGNATORY_MINT_SECRET: {e}"))
+        })?;
         let pubkey = secret.public_key();
         Ok(Self { secret, pubkey })
     }
@@ -207,11 +217,23 @@ impl BlindSigner for LocalDhkeSigner {
                 .map_err(|e| MintError::InvalidRequest(format!("invalid B_: {e}")))?;
             let c = cdk_common::dhke::sign_message(&self.secret, &b)
                 .map_err(|e| MintError::InvalidRequest(format!("dhke sign: {e}")))?;
-            sigs.push(BlindSignature {
-                amount: output.amount,
-                id: output.id.clone(),
-                c: c.to_string(),
-            });
+            // NUT-12: attach a DLEQ proof so wallets can verify the
+            // signature offline. The DLEQ does not cover the keyset id and
+            // the dev keyset id is not a valid NUT-02 id, so compute it under
+            // a placeholder id and keep the real one on the response.
+            let placeholder = Id::from_str("009a1f293253e41e")
+                .map_err(|e| MintError::InvalidRequest(format!("keyset id: {e}")))?;
+            let signed = cdk_common::BlindSignature::new(
+                Amount::from(output.amount),
+                c,
+                placeholder,
+                &b,
+                self.secret.clone(),
+            )
+            .map_err(|e| MintError::InvalidRequest(format!("dleq: {e}")))?;
+            let mut sig = from_cdk_blind_signature(signed)?;
+            sig.id = output.id.clone();
+            sigs.push(sig);
         }
         Ok(sigs)
     }
@@ -276,6 +298,10 @@ fn from_cdk_blind_signature(sig: cdk_common::BlindSignature) -> Result<BlindSign
         amount: u64::from(sig.amount),
         id: sig.keyset_id.to_string(),
         c: sig.c.to_string(),
+        dleq: sig.dleq.map(|d| DleqProof {
+            e: d.e.to_string(),
+            s: d.s.to_string(),
+        }),
     })
 }
 
@@ -314,5 +340,49 @@ fn cdk_keysets_to_state(keysets: &cdk_signatory::signatory::SignatoryKeysets) ->
         active_keyset_id,
         keysets: entries,
         keys,
+    }
+}
+
+#[cfg(test)]
+mod dleq_tests {
+    use super::*;
+    use cdk_common::SecretKey;
+
+    #[tokio::test]
+    async fn local_signer_attaches_verifiable_dleq() {
+        let sk = SecretKey::generate();
+        let signer = LocalDhkeSigner::from_hex_secret(&sk.to_string()).unwrap();
+        let b = SecretKey::generate().public_key();
+        let out = BlindedMessage {
+            amount: 8,
+            id: KEYSET_ID.to_string(),
+            b: b.to_string(),
+        };
+        let sigs = signer.blind_sign(&[out]).await.unwrap();
+        assert_eq!(sigs[0].id, KEYSET_ID);
+        let d = sigs[0].dleq.clone().expect("dleq present");
+        let cdk_sig = cdk_common::BlindSignature {
+            amount: Amount::from(8u64),
+            keyset_id: Id::from_str("009a1f293253e41e").unwrap(),
+            c: PublicKey::from_str(&sigs[0].c).unwrap(),
+            dleq: Some(cdk_common::nuts::BlindSignatureDleq {
+                e: SecretKey::from_str(&d.e).unwrap(),
+                s: SecretKey::from_str(&d.s).unwrap(),
+            }),
+        };
+        cdk_sig.verify_dleq(sk.public_key(), b).unwrap();
+        assert!(cdk_sig
+            .verify_dleq(SecretKey::generate().public_key(), b)
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn mock_signer_omits_dleq() {
+        let out = BlindedMessage {
+            amount: 1,
+            id: KEYSET_ID.to_string(),
+            b: "02ab".into(),
+        };
+        assert!(mock_blind_sign(&out).dleq.is_none());
     }
 }

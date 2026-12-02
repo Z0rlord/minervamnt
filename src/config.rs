@@ -27,6 +27,40 @@ pub struct AppConfig {
     pub melt: MeltConfig,
     #[serde(default)]
     pub receipts: ReceiptsConfig,
+    #[serde(default)]
+    pub auth: AuthConfig,
+}
+
+/// NUT-21 clear authentication. Disabled by default; when enabled, requests
+/// to `protected_endpoints` must carry a `Clear-auth: <CAT>` header with a
+/// JWT access token issued by the configured OIDC service.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AuthConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// OIDC discovery document URL (`.well-known/openid-configuration`).
+    #[serde(default)]
+    pub openid_discovery: Option<String>,
+    /// OIDC client id wallets authenticate with.
+    #[serde(default)]
+    pub client_id: Option<String>,
+    /// Expected `iss` claim; required when `jwks_json` is used without a
+    /// discovery document.
+    #[serde(default)]
+    pub issuer: Option<String>,
+    /// Inline JWKS (JSON string) used instead of fetching keys from the
+    /// discovery document; for tests and static-key deployments.
+    #[serde(default)]
+    pub jwks_json: Option<String>,
+    #[serde(default)]
+    pub protected_endpoints: Vec<ProtectedEndpoint>,
+}
+
+/// One NUT-21 protected endpoint: exact path, or prefix when it ends in `*`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ProtectedEndpoint {
+    pub method: String,
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
